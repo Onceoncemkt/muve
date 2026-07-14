@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createAdmin } from '@supabase/supabase-js'
+import { fechaHoyEnCiudad } from '@/lib/fechas'
 import type { DiaSemana } from '@/types'
 
 function admin() {
@@ -9,6 +10,55 @@ function admin() {
     process.env.SUPABASE_SERVICE_ROLE_KEY!,
     { auth: { autoRefreshToken: false, persistSession: false } }
   )
+}
+
+type AccesoHorario =
+  | { ok: true; negocioId: string; ciudad: string | null }
+  | { ok: false; response: NextResponse }
+
+/**
+ * Resuelve quién pide la operación y a qué negocio pertenece el horario. Un staff solo
+ * puede tocar los horarios de SU negocio; el admin, los de cualquiera.
+ */
+async function autorizarSobreHorario(
+  db: ReturnType<typeof admin>,
+  horarioId: string
+): Promise<AccesoHorario> {
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) {
+    return { ok: false, response: NextResponse.json({ error: 'No autenticado' }, { status: 401 }) }
+  }
+
+  const { data: perfil } = await db
+    .from('users')
+    .select('rol, negocio_id')
+    .eq('id', user.id)
+    .single<{ rol: string; negocio_id: string | null }>()
+
+  if (!perfil || !['staff', 'admin'].includes(perfil.rol)) {
+    return { ok: false, response: NextResponse.json({ error: 'Sin permisos' }, { status: 403 }) }
+  }
+
+  const { data: horario } = await db
+    .from('horarios')
+    .select('id, negocio_id, negocios(ciudad)')
+    .eq('id', horarioId)
+    .maybeSingle<{ id: string; negocio_id: string; negocios: { ciudad: string | null } | { ciudad: string | null }[] | null }>()
+
+  if (!horario) {
+    return { ok: false, response: NextResponse.json({ error: 'Horario no encontrado' }, { status: 404 }) }
+  }
+
+  if (perfil.rol === 'staff' && perfil.negocio_id !== horario.negocio_id) {
+    return {
+      ok: false,
+      response: NextResponse.json({ error: 'Este horario no pertenece a tu negocio' }, { status: 403 }),
+    }
+  }
+
+  const negocio = Array.isArray(horario.negocios) ? horario.negocios[0] : horario.negocios
+  return { ok: true, negocioId: horario.negocio_id, ciudad: negocio?.ciudad ?? null }
 }
 
 function normalizarTextoOpcional(value: unknown): string | null {
@@ -34,19 +84,12 @@ export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return NextResponse.json({ error: 'No autenticado' }, { status: 401 })
-
   const db = admin()
-
-  const { data: perfil } = await db
-    .from('users').select('rol').eq('id', user.id).single()
-  if (!perfil || !['staff', 'admin'].includes(perfil.rol)) {
-    return NextResponse.json({ error: 'Sin permisos' }, { status: 403 })
-  }
-
   const { id } = await params
+
+  const acceso = await autorizarSobreHorario(db, id)
+  if (!acceso.ok) return acceso.response
+
   const body = await request.json().catch(() => ({}))
 
   // Solo se pueden actualizar estos campos
@@ -108,6 +151,7 @@ export async function PATCH(
     .from('horarios')
     .update(updates)
     .eq('id', id)
+    .eq('negocio_id', acceso.negocioId)
     .select('*')
     .single()
 
@@ -119,27 +163,54 @@ export async function PATCH(
   return NextResponse.json({ horario: data })
 }
 
-// DELETE /api/negocio/horarios/[id] — solo admin
+// DELETE /api/negocio/horarios/[id] — staff de su propio negocio, o admin
 export async function DELETE(
   _request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return NextResponse.json({ error: 'No autenticado' }, { status: 401 })
-
   const db = admin()
-
-  const { data: perfil } = await db
-    .from('users').select('rol').eq('id', user.id).single()
-  if (!perfil || perfil.rol !== 'admin') {
-    return NextResponse.json({ error: 'Solo admin puede eliminar horarios' }, { status: 403 })
-  }
-
   const { id } = await params
 
-  const { error } = await db.from('horarios').delete().eq('id', id)
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+  const acceso = await autorizarSobreHorario(db, id)
+  if (!acceso.ok) return acceso.response
+
+  // Borrar un horario arrastra sus reservaciones (FK on delete cascade), así que no se
+  // puede eliminar si todavía hay gente con una reserva activa de hoy en adelante.
+  const hoy = fechaHoyEnCiudad(acceso.ciudad)
+  const { count, error: reservacionesError } = await db
+    .from('reservaciones')
+    .select('id', { count: 'exact', head: true })
+    .eq('horario_id', id)
+    .eq('estado', 'confirmada')
+    .gte('fecha', hoy)
+
+  if (reservacionesError) {
+    return NextResponse.json(
+      { error: 'No se pudieron verificar las reservaciones de este horario' },
+      { status: 500 }
+    )
+  }
+
+  if ((count ?? 0) > 0) {
+    return NextResponse.json(
+      {
+        error: 'No puedes eliminar este horario porque tiene reservaciones activas. Desactívalo para que no acepte nuevas reservas.',
+        reservaciones_activas: count,
+      },
+      { status: 409 }
+    )
+  }
+
+  const { error } = await db
+    .from('horarios')
+    .delete()
+    .eq('id', id)
+    .eq('negocio_id', acceso.negocioId)
+
+  if (error) {
+    console.error('[DELETE /api/negocio/horarios/id]', error)
+    return NextResponse.json({ error: error.message }, { status: 500 })
+  }
 
   return NextResponse.json({ success: true })
 }

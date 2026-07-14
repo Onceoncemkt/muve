@@ -150,7 +150,7 @@ function serializarHorarioGeneralGym(horario: HorarioGeneralGym) {
 }
 
 export default function NegocioHorariosPage() {
-  const [rol, setRol] = useState<Rol>('staff')
+  const [, setRol] = useState<Rol>('staff')
   const [negocios, setNegocios] = useState<NegocioOption[]>([])
   const [negocioId, setNegocioId] = useState('')
 
@@ -607,8 +607,36 @@ export default function NegocioHorariosPage() {
     }
   }
 
+  async function alternarActivoHorario(horario: HorarioConSpots) {
+    setActualizandoId(horario.id)
+    setMensaje(null)
+    try {
+      const res = await fetch(`/api/negocio/horarios/${horario.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ activo: !horario.activo }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setMensaje({ tipo: 'error', texto: data.error ?? 'No se pudo actualizar el horario' })
+      } else {
+        setMensaje({
+          tipo: 'ok',
+          texto: horario.activo
+            ? 'Horario desactivado. Ya no acepta nuevas reservas.'
+            : 'Horario activado.',
+        })
+        void cargarHorarios(negocioId, categoriaActiva)
+      }
+    } catch {
+      setMensaje({ tipo: 'error', texto: 'Error de conexión al actualizar el horario' })
+    } finally {
+      setActualizandoId(null)
+    }
+  }
+
   async function eliminarHorario(horarioId: string) {
-    if (!confirm('¿Eliminar este horario de forma permanente?')) return
+    if (!confirm('¿Seguro que quieres eliminar este horario? Esta acción no se puede deshacer.')) return
 
     setActualizandoId(horarioId)
     setMensaje(null)
@@ -1398,8 +1426,16 @@ export default function NegocioHorariosPage() {
                                       </button>
                                       <button
                                         type="button"
+                                        onClick={() => void alternarActivoHorario(horario)}
+                                        disabled={actualizandoId === horario.id}
+                                        className="rounded-md border border-[#E5E5E5] bg-white px-2 py-1 text-[10px] font-bold uppercase text-[#666] transition-colors hover:border-[#999] disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        {horario.activo ? 'Desactivar' : 'Activar'}
+                                      </button>
+                                      <button
+                                        type="button"
                                         onClick={() => void eliminarHorario(horario.id)}
-                                        disabled={actualizandoId === horario.id || rol !== 'admin'}
+                                        disabled={actualizandoId === horario.id}
                                         className="rounded-md bg-red-100 px-2 py-1 text-[10px] font-bold uppercase text-red-700 transition-colors hover:bg-red-200 disabled:cursor-not-allowed disabled:opacity-40"
                                       >
                                         Eliminar
