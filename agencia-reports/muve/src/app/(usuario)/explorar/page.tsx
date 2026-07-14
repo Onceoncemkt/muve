@@ -424,7 +424,7 @@ export default function ExplorarPage() {
       if (!res.ok) {
         setMensajeReservaPorNegocioId((prev) => ({
           ...prev,
-          [negocioId]: { tipo: 'error', texto: data.error ?? 'No se pudo crear la reservación' },
+          [negocioId]: { tipo: 'error', texto: data.error ?? 'No se pudo hacer el check-in' },
         }))
         return
       }
@@ -433,13 +433,13 @@ export default function ExplorarPage() {
         ...prev,
         [negocioId]: {
           tipo: 'ok',
-          texto: `Reservación confirmada para ${etiquetaDia}. Muestra tu QR al llegar.`,
+          texto: `Check-in confirmado para ${etiquetaDia}. Muestra tu QR al llegar.`,
         },
       }))
     } catch {
       setMensajeReservaPorNegocioId((prev) => ({
         ...prev,
-        [negocioId]: { tipo: 'error', texto: 'Error de conexión al crear la reservación' },
+        [negocioId]: { tipo: 'error', texto: 'Error de conexión al hacer el check-in' },
       }))
     } finally {
       setReservandoDiaRestaurante(null)
@@ -928,34 +928,26 @@ export default function ExplorarPage() {
                   {esRestaurante ? (
                     puedeReservar ? (
                       <div className="mt-4 space-y-2">
-                        <div className="grid grid-cols-2 gap-2">
-                          {([0, 1] as const).map((offsetDias) => {
-                            const reservandoEsteDia = reservandoDiaRestaurante === `${negocio.id}:${offsetDias}`
-                            const hayOtroEnCurso = reservandoDiaRestaurante !== null && !reservandoEsteDia
-                            return (
-                              <button
-                                key={`${negocio.id}-dia-${offsetDias}`}
-                                type="button"
-                                onClick={(event) => {
-                                  event.stopPropagation()
-                                  void reservarDiaRestaurante(negocio, offsetDias)
-                                }}
-                                disabled={limiteLugarAlcanzado || reservandoEsteDia || hayOtroEnCurso}
-                                className={`rounded-lg px-3 py-2 text-sm font-bold transition-colors ${
-                                  limiteLugarAlcanzado
-                                    ? 'cursor-not-allowed border border-[#E5E5E5] bg-[#F7F7F7] text-[#888]'
-                                    : 'bg-[#0A0A0A] text-[#E8FF47] hover:bg-[#222] disabled:opacity-60'
-                                }`}
-                              >
-                                {reservandoEsteDia
-                                  ? 'Reservando...'
-                                  : offsetDias === 0
-                                    ? 'Reservar para hoy'
-                                    : 'Reservar para mañana'}
-                              </button>
-                            )
-                          })}
-                        </div>
+                        {(() => {
+                          const haciendoCheckin = reservandoDiaRestaurante === `${negocio.id}:0`
+                          return (
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                void reservarDiaRestaurante(negocio, 0)
+                              }}
+                              disabled={limiteLugarAlcanzado || haciendoCheckin}
+                              className={`w-full rounded-lg px-3 py-2 text-sm font-bold transition-colors ${
+                                limiteLugarAlcanzado
+                                  ? 'cursor-not-allowed border border-[#E5E5E5] bg-[#F7F7F7] text-[#888]'
+                                  : 'bg-[#0A0A0A] text-[#E8FF47] hover:bg-[#222] disabled:opacity-60'
+                              }`}
+                            >
+                              {haciendoCheckin ? 'Confirmando...' : 'Check-in para hoy'}
+                            </button>
+                          )
+                        })()}
                         {limiteLugarAlcanzado && (
                           <p className="text-center text-xs font-semibold text-[#888]">
                             Límite de visitas alcanzado aquí este mes
@@ -1018,12 +1010,8 @@ export default function ExplorarPage() {
                           : limiteLugarAlcanzado
                             ? 'Límite alcanzado'
                           : menuReservasAbierto
-                            ? esWellness
-                              ? 'Ocultar disponibilidad'
-                              : 'Ocultar horarios'
-                            : esWellness
-                              ? 'Reservar servicio'
-                              : 'Reservar clase'}
+                            ? 'Ocultar horarios'
+                            : 'Reservar'}
                       </button>
                     )
                   )}
