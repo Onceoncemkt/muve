@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createServiceClient } from '@/lib/supabase/service'
 import { tarifaNegocioPorCheckin } from '@/lib/planes'
+import { fechaHoyEnCiudad } from '@/lib/fechas'
 import type { Rol } from '@/types'
 
 const ESTADOS_VALIDOS = ['confirmada', 'completada', 'no_show', 'cancelada'] as const
@@ -39,35 +40,43 @@ function isoFecha(d: Date) {
   return d.toISOString().slice(0, 10)
 }
 
-function rangoFechasDesdePeriodo(periodo: string, desde: string | null, hasta: string | null) {
-  const hoy = new Date()
-  hoy.setHours(0, 0, 0, 0)
+/**
+ * `hoyNegocio` (YYYY-MM-DD) viene de la zona horaria del negocio, no del servidor: en UTC,
+ * a partir de las 18:00 del centro de México el día ya avanzó y "hoy" mostraba mañana.
+ */
+function rangoFechasDesdePeriodo(
+  periodo: string,
+  desde: string | null,
+  hasta: string | null,
+  hoyNegocio: string
+) {
   if (periodo === 'historial') {
     return { desde: null, hasta: null }
   }
 
   if (periodo === 'hoy') {
-    const f = isoFecha(hoy)
-    return { desde: f, hasta: f }
+    return { desde: hoyNegocio, hasta: hoyNegocio }
   }
+
+  const [anio, mes, dia] = hoyNegocio.split('-').map(Number)
+  const hoy = new Date(Date.UTC(anio, mes - 1, dia))
 
   if (periodo === 'proximas') {
     const manana = new Date(hoy)
-    manana.setDate(hoy.getDate() + 1)
+    manana.setUTCDate(hoy.getUTCDate() + 1)
     return { desde: isoFecha(manana), hasta: null }
   }
 
   if (periodo === 'semana') {
-    const dia = hoy.getDay()
-    const offsetLunes = (dia + 6) % 7
+    const offsetLunes = (hoy.getUTCDay() + 6) % 7
     const lunes = new Date(hoy)
-    lunes.setDate(hoy.getDate() - offsetLunes)
-    return { desde: isoFecha(lunes), hasta: isoFecha(hoy) }
+    lunes.setUTCDate(hoy.getUTCDate() - offsetLunes)
+    return { desde: isoFecha(lunes), hasta: hoyNegocio }
   }
 
   if (periodo === 'mes') {
-    const primer = new Date(hoy.getFullYear(), hoy.getMonth(), 1)
-    return { desde: isoFecha(primer), hasta: isoFecha(hoy) }
+    const primer = new Date(Date.UTC(hoy.getUTCFullYear(), hoy.getUTCMonth(), 1))
+    return { desde: isoFecha(primer), hasta: hoyNegocio }
   }
 
   if (periodo === 'rango') {
@@ -149,8 +158,6 @@ export async function GET(request: NextRequest) {
       ? (estadoParam as EstadoReservacion)
       : null
 
-  const { desde, hasta } = rangoFechasDesdePeriodo(periodo, desdeParam, hastaParam)
-
   const db = createServiceClient()
 
   const negocioConsulta = await db
@@ -176,6 +183,13 @@ export async function GET(request: NextRequest) {
     ciudad: null,
     plan_negocio: null,
   }
+
+  const { desde, hasta } = rangoFechasDesdePeriodo(
+    periodo,
+    desdeParam,
+    hastaParam,
+    fechaHoyEnCiudad(negocio.ciudad)
+  )
 
   const tarifaCheckin = tarifaNegocioPorCheckin({
     categoria: negocio.categoria,

@@ -14,45 +14,7 @@ import {
 import { planExpirado, resolverVentanaCiclo } from '@/lib/ciclos'
 import { getValidadorSession } from '@/lib/validador-auth'
 import { notificarActualizacionWallet } from '@/lib/wallet/notificar-actualizacion'
-// Zona horaria del negocio según su ciudad (Ensenada usa horario del Pacífico;
-// el resto, centro de México). Necesario porque el servidor corre en UTC.
-function zonaHorariaPorCiudad(ciudad: string | null | undefined): string {
-  return (ciudad ?? '').trim().toLowerCase() === 'ensenada'
-    ? 'America/Tijuana'
-    : 'America/Mexico_City'
-}
-
-// Fecha (YYYY-MM-DD), día de la semana y hora (HH:MM:SS) ACTUALES en la zona
-// horaria del negocio, no en la del servidor.
-function partesEnZona(timeZone: string): { fecha: string; hora: string; dia: string } {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-    weekday: 'long',
-  })
-  const p: Record<string, string> = {}
-  for (const part of fmt.formatToParts(new Date())) p[part.type] = part.value
-  const mapaDia: Record<string, string> = {
-    Sunday: 'domingo',
-    Monday: 'lunes',
-    Tuesday: 'martes',
-    Wednesday: 'miercoles',
-    Thursday: 'jueves',
-    Friday: 'viernes',
-    Saturday: 'sabado',
-  }
-  return {
-    fecha: `${p.year}-${p.month}-${p.day}`,
-    hora: `${p.hour}:${p.minute}:${p.second}`,
-    dia: mapaDia[p.weekday] ?? 'lunes',
-  }
-}
+import { partesEnZona, zonaHorariaPorCiudad } from '@/lib/fechas'
 
 export async function POST(request: NextRequest) {
   // Contexto para diagnóstico: se rellena durante el flujo y se registra si algo lanza.
@@ -436,16 +398,25 @@ export async function POST(request: NextRequest) {
 
   const categoriaNegocio = typeof negocio.categoria === 'string' ? negocio.categoria : null
   const categoriasNegocio = normalizarCategoriasNegocio(negocio.categorias, categoriaNegocio)
-  const tieneGymYClases = categoriasNegocio.includes('gimnasio') && categoriasNegocio.includes('clases')
+  const tieneGym = categoriasNegocio.includes('gimnasio')
+  const tieneClases = categoriasNegocio.includes('clases')
+  const tieneGymYClases = tieneGym && tieneClases
   const zonaNegocio = resolverZonaNegocio({ zona: negocio.zona, ciudad: negocio.ciudad })
   const montoMaximoAutorizadoMxn = categoriaNegocio === 'restaurante'
     ? Math.max(Math.trunc(negocio.monto_maximo_visita ?? 0), 0)
     : null
-  const hoy = new Date().toISOString().split('T')[0]
+  const zonaHorariaNegocio = zonaHorariaPorCiudad(negocio.ciudad)
+  const hoy = partesEnZona(zonaHorariaNegocio).fecha
   let tipoServicioDetectado: 'gym' | 'clase' | null = null
+  // Solo los negocios de gym/clases tienen tipo de servicio. Un restaurante o una
+  // estética no lo tienen: dejarlo en null preserva su categoría real más abajo.
   let tipoServicioEfectivo: 'gym' | 'clase' | null = tieneGymYClases
     ? null
-    : (categoriasNegocio.includes('gimnasio') ? 'gym' : 'clase')
+    : tieneGym
+      ? 'gym'
+      : tieneClases
+        ? 'clase'
+        : null
   let categoriaEfectiva: string | null = categoriaNegocio
   let montoNegocioMxn = tarifaNegocioPorCheckin({
     categoria: categoriaNegocio,
@@ -584,7 +555,11 @@ export async function POST(request: NextRequest) {
       }
     }
   }
-  tipoServicioEfectivo = tipoServicioDetectado ?? tipoServicioBody ?? tipoServicioEfectivo
+  // Un negocio sin gym ni clases (restaurante, estética) no tiene tipo de servicio, aunque
+  // su horario genérico esté guardado como 'clase'. Forzarlo lo reclasificaría como clase.
+  tipoServicioEfectivo = (tieneGym || tieneClases)
+    ? (tipoServicioDetectado ?? tipoServicioBody ?? tipoServicioEfectivo)
+    : null
   if (tieneGymYClases && !tipoServicioEfectivo) {
     return NextResponse.json({ valido: false, error: 'Selecciona el servicio usado: Gym o Clase.' }, { status: 400 })
   }

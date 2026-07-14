@@ -25,6 +25,7 @@ import {
   normalizarPlan,
   puedeReservarConPlan,
 } from '@/lib/planes'
+import { fechaHoyEnCiudad } from '@/lib/fechas'
 
 type EstadoPlanUsuario = {
   authenticated: boolean
@@ -265,6 +266,7 @@ export default function ExplorarPage() {
   const [servicioSeleccionadoPorNegocioId, setServicioSeleccionadoPorNegocioId] =
     useState<Record<string, string>>({})
   const [reservandoHorarioId, setReservandoHorarioId] = useState<string | null>(null)
+  const [reservandoDiaRestaurante, setReservandoDiaRestaurante] = useState<string | null>(null)
   const [errorCargaNegocios, setErrorCargaNegocios] = useState<string | null>(null)
   const [reintentandoNegocios, setReintentandoNegocios] = useState(false)
   const [intentoActualCargaNegocios, setIntentoActualCargaNegocios] = useState(1)
@@ -401,6 +403,49 @@ export default function ExplorarPage() {
     setMensajeReservaPorNegocioId((prev) => ({ ...prev, [negocioId]: null }))
     void cargarHorarios(negocioId)
   }, [cargarHorarios])
+  // Los restaurantes no tienen clases ni horarios: se reserva el día completo.
+  const reservarDiaRestaurante = useCallback(async (negocio: Negocio, offsetDias: 0 | 1) => {
+    const negocioId = negocio.id
+    const etiquetaDia = offsetDias === 0 ? 'hoy' : 'mañana'
+    setReservandoDiaRestaurante(`${negocioId}:${offsetDias}`)
+    setMensajeReservaPorNegocioId((prev) => ({ ...prev, [negocioId]: null }))
+
+    try {
+      const res = await fetch('/api/reservaciones', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          negocio_id: negocioId,
+          fecha: fechaHoyEnCiudad(negocio.ciudad, offsetDias),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+
+      if (!res.ok) {
+        setMensajeReservaPorNegocioId((prev) => ({
+          ...prev,
+          [negocioId]: { tipo: 'error', texto: data.error ?? 'No se pudo crear la reservación' },
+        }))
+        return
+      }
+
+      setMensajeReservaPorNegocioId((prev) => ({
+        ...prev,
+        [negocioId]: {
+          tipo: 'ok',
+          texto: `Reservación confirmada para ${etiquetaDia}. Muestra tu QR al llegar.`,
+        },
+      }))
+    } catch {
+      setMensajeReservaPorNegocioId((prev) => ({
+        ...prev,
+        [negocioId]: { tipo: 'error', texto: 'Error de conexión al crear la reservación' },
+      }))
+    } finally {
+      setReservandoDiaRestaurante(null)
+    }
+  }, [])
+
   const reservarHorario = useCallback(async (negocio: Negocio, horario: HorarioExplorar) => {
     const negocioId = negocio.id
     const categoriaNegocio = normalizarCategoriaNegocio(negocio.categoria)
@@ -882,16 +927,50 @@ export default function ExplorarPage() {
 
                   {esRestaurante ? (
                     puedeReservar ? (
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          router.push(`/negocio/${negocio.id}`)
-                        }}
-                        className="mt-4 inline-flex w-full items-center justify-center rounded-lg border border-[#0A0A0A] px-3 py-2 text-sm font-bold text-[#0A0A0A] transition-colors hover:bg-[#0A0A0A] hover:text-[#E8FF47]"
-                      >
-                        Ver más
-                      </button>
+                      <div className="mt-4 space-y-2">
+                        <div className="grid grid-cols-2 gap-2">
+                          {([0, 1] as const).map((offsetDias) => {
+                            const reservandoEsteDia = reservandoDiaRestaurante === `${negocio.id}:${offsetDias}`
+                            const hayOtroEnCurso = reservandoDiaRestaurante !== null && !reservandoEsteDia
+                            return (
+                              <button
+                                key={`${negocio.id}-dia-${offsetDias}`}
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  void reservarDiaRestaurante(negocio, offsetDias)
+                                }}
+                                disabled={limiteLugarAlcanzado || reservandoEsteDia || hayOtroEnCurso}
+                                className={`rounded-lg px-3 py-2 text-sm font-bold transition-colors ${
+                                  limiteLugarAlcanzado
+                                    ? 'cursor-not-allowed border border-[#E5E5E5] bg-[#F7F7F7] text-[#888]'
+                                    : 'bg-[#0A0A0A] text-[#E8FF47] hover:bg-[#222] disabled:opacity-60'
+                                }`}
+                              >
+                                {reservandoEsteDia
+                                  ? 'Reservando...'
+                                  : offsetDias === 0
+                                    ? 'Reservar para hoy'
+                                    : 'Reservar para mañana'}
+                              </button>
+                            )
+                          })}
+                        </div>
+                        {limiteLugarAlcanzado && (
+                          <p className="text-center text-xs font-semibold text-[#888]">
+                            Límite de visitas alcanzado aquí este mes
+                          </p>
+                        )}
+                        {mensajeReserva && (
+                          <div className={`rounded-md px-3 py-2 text-xs font-semibold ${
+                            mensajeReserva.tipo === 'ok'
+                              ? 'bg-[#E8FF47]/40 text-[#0A0A0A]'
+                              : 'bg-red-100 text-red-800'
+                          }`}>
+                            {mensajeReserva.texto}
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <button
                         type="button"

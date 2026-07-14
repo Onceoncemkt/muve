@@ -6,10 +6,41 @@ import { getEmailFrom } from '@/lib/email'
 import { enviarPushAUsuarios, obtenerStaffIdsPorNegocio } from '@/lib/push/server'
 import {
   CREDITOS_POR_PLAN,
+  normalizarCategoriaNegocio,
   normalizarPlan,
   puedeReservarConPlan,
 } from '@/lib/planes'
 import { planExpirado, resolverVentanaCiclo } from '@/lib/ciclos'
+import {
+  diaSemanaDesdeFecha,
+  fechaHoyEnCiudad,
+  partesEnZona,
+  zonaHorariaPorCiudad,
+} from '@/lib/fechas'
+
+// Los restaurantes no tienen clases ni horarios: el beneficio es el acceso por día. Para no
+// tocar el esquema (reservaciones.horario_id es NOT NULL y todos los paneles hacen join con
+// horarios), la reservación se cuelga de un horario genérico 00:00-23:59 que se crea la
+// primera vez que alguien reserva ese día de la semana.
+const HORA_INICIO_RESTAURANTE = '00:00:00'
+const HORA_FIN_RESTAURANTE = '23:59:00'
+const CAPACIDAD_RESTAURANTE = 9999
+
+const COLUMNAS_HORARIO = 'id, capacidad_total, activo, dia_semana, hora_inicio, negocio_id, nombre_coach, tipo_clase, tipo_servicio, tipo_clase_genero'
+
+type HorarioReserva = {
+  id: string
+  capacidad_total: number | null
+  activo: boolean
+  dia_semana: DiaSemana
+  hora_inicio: string
+  negocio_id: string
+  nombre_coach: string | null
+  tipo_clase: string | null
+  tipo_servicio: string | null
+  tipo_clase_genero: TipoClaseGenero | null
+}
+
 type HorarioRelacionReserva = {
   tipo_servicio?: string | null
   negocio_id?: string | null
@@ -26,11 +57,50 @@ function obtenerHorarioRelacionado(relacion: HorarioRelacionReserva | HorarioRel
 function costoCreditoPorTipoServicio(tipoServicio: string | null | undefined) {
   return tipoServicio === 'gym' ? 0.5 : 1
 }
-function diaSemanaDesdeFecha(fecha: string): DiaSemana | null {
-  const dias: DiaSemana[] = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado']
-  const date = new Date(`${fecha}T00:00:00`)
-  if (Number.isNaN(date.getTime())) return null
-  return dias[date.getDay()]
+/**
+ * Devuelve el horario genérico del restaurante para ese día de la semana, creándolo la
+ * primera vez. Se identifica por hora_inicio 00:00 para no chocar con horarios reales que
+ * el negocio ya tuviera cargados.
+ */
+async function obtenerOCrearHorarioRestaurante(
+  db: ReturnType<typeof admin>,
+  negocioId: string,
+  dia: DiaSemana
+): Promise<HorarioReserva | null> {
+  const buscar = async () => {
+    const { data } = await db
+      .from('horarios')
+      .select(COLUMNAS_HORARIO)
+      .eq('negocio_id', negocioId)
+      .eq('dia_semana', dia)
+      .eq('hora_inicio', HORA_INICIO_RESTAURANTE)
+      .limit(1)
+      .maybeSingle<HorarioReserva>()
+    return data
+  }
+
+  const existente = await buscar()
+  if (existente) return existente
+
+  const { data: creado, error } = await db
+    .from('horarios')
+    .insert({
+      negocio_id: negocioId,
+      dia_semana: dia,
+      hora_inicio: HORA_INICIO_RESTAURANTE,
+      hora_fin: HORA_FIN_RESTAURANTE,
+      capacidad_total: CAPACIDAD_RESTAURANTE,
+      activo: true,
+      tipo_servicio: 'clase',
+    })
+    .select(COLUMNAS_HORARIO)
+    .single<HorarioReserva>()
+
+  if (error || !creado) {
+    // Otra reservación simultánea pudo haberlo creado primero.
+    return await buscar()
+  }
+  return creado
 }
 
 
@@ -462,10 +532,15 @@ export async function POST(request: NextRequest) {
   }
 
   const body = await request.json().catch(() => ({}))
-  const { horario_id, fecha, servicio_id } = body as { horario_id?: string; fecha?: string; servicio_id?: string }
+  const { horario_id, fecha, servicio_id, negocio_id } = body as {
+    horario_id?: string
+    fecha?: string
+    servicio_id?: string
+    negocio_id?: string
+  }
 
-  if (!horario_id || !fecha) {
-    return NextResponse.json({ error: 'horario_id y fecha son requeridos' }, { status: 400 })
+  if (!fecha || (!horario_id && !negocio_id)) {
+    return NextResponse.json({ error: 'fecha y (horario_id o negocio_id) son requeridos' }, { status: 400 })
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
     return NextResponse.json({ error: 'Formato de fecha inválido (YYYY-MM-DD)' }, { status: 400 })
@@ -476,56 +551,97 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Fecha inválida' }, { status: 400 })
   }
 
-  const hoy = new Date().toISOString().split('T')[0]
-  if (fecha < hoy) {
-    return NextResponse.json({ error: 'No puedes reservar fechas pasadas' }, { status: 400 })
-  }
-
   const db = admin()
 
-  // Verificar que el horario existe y está activo
-  const { data: horario, error: hError } = await db
-    .from('horarios')
-    .select('id, capacidad_total, activo, dia_semana, hora_inicio, negocio_id, nombre_coach, tipo_clase, tipo_servicio, tipo_clase_genero')
-    .eq('id', horario_id)
-    .single()
+  // Reserva con horario (clases, gym, wellness). Los restaurantes llegan sin horario_id.
+  let horario: HorarioReserva | null = null
+  if (horario_id) {
+    const { data, error: hError } = await db
+      .from('horarios')
+      .select(COLUMNAS_HORARIO)
+      .eq('id', horario_id)
+      .single<HorarioReserva>()
 
-  if (hError || !horario) {
-    return NextResponse.json({ error: 'Horario no encontrado' }, { status: 404 })
+    if (hError || !data) {
+      return NextResponse.json({ error: 'Horario no encontrado' }, { status: 404 })
+    }
+    if (!data.activo) {
+      return NextResponse.json({ error: 'Horario no disponible' }, { status: 400 })
+    }
+    if (data.dia_semana !== diaSolicitado) {
+      return NextResponse.json(
+        { error: 'Este horario no corresponde al día seleccionado' },
+        { status: 400 }
+      )
+    }
+    horario = data
   }
-  if (!horario.activo) {
-    return NextResponse.json({ error: 'Horario no disponible' }, { status: 400 })
-  }
-  if (horario.dia_semana !== diaSolicitado) {
-    return NextResponse.json(
-      { error: 'Este horario no corresponde al día seleccionado' },
-      { status: 400 }
-    )
-  }
-  const fechaHoraInicio = new Date(`${fecha}T${horario.hora_inicio}`)
-  if (!Number.isNaN(fechaHoraInicio.getTime()) && Date.now() >= fechaHoraInicio.getTime()) {
-    return NextResponse.json(
-      { error: 'Ya no puedes reservar esta clase. Las reservaciones cierran en punto de la hora de inicio.' },
-      { status: 400 }
-    )
+
+  const negocioIdObjetivo = horario?.negocio_id ?? (typeof negocio_id === 'string' ? negocio_id.trim() : '')
+  if (!negocioIdObjetivo) {
+    return NextResponse.json({ error: 'No se pudo identificar el negocio de la reservación' }, { status: 400 })
   }
 
   const { data: negocioContexto, error: negocioContextoError } = await db
     .from('negocios')
-    .select('nombre, categoria, nivel, plan_requerido')
-    .eq('id', horario.negocio_id)
+    .select('nombre, categoria, nivel, plan_requerido, ciudad')
+    .eq('id', negocioIdObjetivo)
     .maybeSingle<{
       nombre: string
       categoria: string
       nivel?: 'basico' | 'plus' | 'total' | null
       plan_requerido?: 'basico' | 'plus' | 'total' | null
+      ciudad?: string | null
     }>()
 
   if (negocioContextoError || !negocioContexto) {
     return NextResponse.json({ error: 'No se pudo validar el negocio de la reservación' }, { status: 400 })
   }
 
-  const esWellness = negocioContexto.categoria === 'estetica'
+  const categoriaNegocio = normalizarCategoriaNegocio(negocioContexto.categoria)
+  const esRestaurante = categoriaNegocio === 'restaurante'
+  const esWellness = categoriaNegocio === 'estetica'
+
+  if (!horario) {
+    if (!esRestaurante) {
+      return NextResponse.json(
+        { error: 'Selecciona un horario para reservar en este negocio' },
+        { status: 400 }
+      )
+    }
+    horario = await obtenerOCrearHorarioRestaurante(db, negocioIdObjetivo, diaSolicitado)
+    if (!horario) {
+      return NextResponse.json(
+        { error: 'No se pudo preparar la reservación de este restaurante' },
+        { status: 500 }
+      )
+    }
+  }
+
+  // El servidor corre en UTC: sin esto, después de las 18:00 hora del centro "hoy" ya es
+  // mañana y reservar para hoy se rechazaba como fecha pasada.
+  const hoyNegocio = fechaHoyEnCiudad(negocioContexto.ciudad)
+  if (fecha < hoyNegocio) {
+    return NextResponse.json({ error: 'No puedes reservar fechas pasadas' }, { status: 400 })
+  }
+
+  if (esRestaurante) {
+    if (fecha !== hoyNegocio && fecha !== fechaHoyEnCiudad(negocioContexto.ciudad, 1)) {
+      return NextResponse.json(
+        { error: 'En restaurantes solo puedes reservar para hoy o para mañana' },
+        { status: 400 }
+      )
+    }
+  } else {
+    // Comparación en la zona del negocio (wall-clock), no en la del servidor.
+    const { fecha: fechaZona, hora: horaZona } = partesEnZona(zonaHorariaPorCiudad(negocioContexto.ciudad))
+    if (`${fechaZona}T${horaZona}` >= `${fecha}T${horario.hora_inicio}`) {
+      return NextResponse.json(
+        { error: 'Ya no puedes reservar esta clase. Las reservaciones cierran en punto de la hora de inicio.' },
+        { status: 400 }
+      )
+    }
+  }
   let servicioReservado: { id: string; nombre: string; precio_normal_mxn: number } | null = null
 
   if (esWellness) {
@@ -702,7 +818,7 @@ export async function POST(request: NextRequest) {
     .from('reservaciones')
     .select('id')
     .eq('user_id', user.id)
-    .eq('horario_id', horario_id)
+    .eq('horario_id', horario.id)
     .eq('fecha', fecha)
     .eq('estado', 'confirmada')
     .limit(1)
@@ -712,19 +828,25 @@ export async function POST(request: NextRequest) {
   }
 
   if ((reservacionExistente ?? []).length > 0) {
-    return NextResponse.json({ error: 'Ya tienes una reservación en este horario' }, { status: 409 })
+    return NextResponse.json(
+      { error: esRestaurante ? 'Ya tienes una reservación para ese día aquí' : 'Ya tienes una reservación en este horario' },
+      { status: 409 }
+    )
   }
 
-  // Verificar spots disponibles
-  const { count } = await db
-    .from('reservaciones')
-    .select('id', { count: 'exact', head: true })
-    .eq('horario_id', horario_id)
-    .eq('fecha', fecha)
-    .eq('estado', 'confirmada')
+  // Los restaurantes dan acceso por día, sin cupo por horario.
+  const capacidadTotal = typeof horario.capacidad_total === 'number' ? horario.capacidad_total : null
+  if (!esRestaurante && capacidadTotal !== null) {
+    const { count } = await db
+      .from('reservaciones')
+      .select('id', { count: 'exact', head: true })
+      .eq('horario_id', horario.id)
+      .eq('fecha', fecha)
+      .eq('estado', 'confirmada')
 
-  if ((count ?? 0) >= horario.capacidad_total) {
-    return NextResponse.json({ error: 'No hay spots disponibles' }, { status: 409 })
+    if ((count ?? 0) >= capacidadTotal) {
+      return NextResponse.json({ error: 'No hay spots disponibles' }, { status: 409 })
+    }
   }
 
   // Crear reservación
@@ -732,7 +854,7 @@ export async function POST(request: NextRequest) {
     .from('reservaciones')
     .insert({
       user_id: user.id,
-      horario_id,
+      horario_id: horario.id,
       fecha,
       estado: 'confirmada',
       servicio_id: servicioReservado?.id ?? null,
@@ -810,10 +932,12 @@ export async function POST(request: NextRequest) {
   const usuarioNombre = usuarioData?.nombre ?? user.email?.split('@')[0] ?? 'Usuario'
   const usuarioEmail = usuarioData?.email ?? user.email ?? null
   const tieneLesiones = typeof usuarioData?.lesiones === 'string' && usuarioData.lesiones.trim().length > 0
-  const hora = formatHora(horario.hora_inicio)
-  const nombreCoach = normalizarTextoOpcional((horario as { nombre_coach?: unknown }).nombre_coach)
-  const tipoClase = normalizarTextoOpcional((horario as { tipo_clase?: unknown }).tipo_clase)
-  const tipoServicio = servicioReservado?.nombre ?? tipoClase ?? 'Clase'
+  const hora = esRestaurante ? 'Todo el día' : formatHora(horario.hora_inicio)
+  const nombreCoach = esRestaurante ? null : normalizarTextoOpcional(horario.nombre_coach)
+  const tipoClase = esRestaurante ? null : normalizarTextoOpcional(horario.tipo_clase)
+  const tipoServicio = esRestaurante
+    ? 'Acceso al restaurante'
+    : (servicioReservado?.nombre ?? tipoClase ?? 'Clase')
 
   if (typeof horario.negocio_id === 'string') {
     const staffIds = await obtenerStaffIdsPorNegocio(horario.negocio_id)

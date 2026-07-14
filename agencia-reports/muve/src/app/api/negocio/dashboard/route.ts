@@ -523,7 +523,7 @@ export async function GET(request: NextRequest) {
       .from('reservaciones')
       .select(`
         id, fecha, estado, created_at, servicio_id, servicio_nombre,
-        users ( id, nombre, email ),
+        users ( id, nombre, email, plan ),
         horarios!inner ( id, dia_semana, hora_inicio, hora_fin, nombre_coach, tipo_clase, negocio_id )
       `)
       .eq('horarios.negocio_id', negocioIdObjetivo)
