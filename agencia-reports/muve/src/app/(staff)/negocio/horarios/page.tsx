@@ -23,10 +23,13 @@ const CATEGORIA_TAB_LABELS: Record<Categoria, string> = {
 const TIPOS_CLASE_OPCIONES = [
   'Cycling',
   'Pilates Reformer',
-  'Yoga',
-  'HIIT',
+  'Pilates Mat',
   'Funcional',
+  'Box',
+  'Yoga',
   'Barre',
+  'HIIT',
+  'Zumba',
   'Otro',
 ]
 const GYM_HOURS_PREFIX = '__MUVET_GYM_HOURS__'
